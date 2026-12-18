@@ -9,6 +9,12 @@ import ora from 'ora';
 import { BufferApi } from '../lib/api.js';
 import { loadConfig, loadProfilesCache } from '../lib/config.js';
 import { processTemplate } from '../lib/templates.js';
+import {
+  findProfile,
+  parseScheduleTime,
+  validateHttpUrl,
+  validateScheduleOptions
+} from '../lib/post-helpers.js';
 import type { PostOptions, CreateUpdateParams, Profile } from '../lib/types.js';
 
 // =============================================================================
@@ -19,6 +25,20 @@ export async function postCommand(message: string, options: PostOptions): Promis
   const api = BufferApi.fromAuth();
   if (!api) {
     console.log(chalk.red('\n❌ Not authenticated. Run: buffer-cli auth\n'));
+    process.exit(1);
+  }
+
+  // Validate scheduling flags and media URLs before templating or posting
+  try {
+    validateScheduleOptions(options);
+    if (options.image) {
+      validateHttpUrl(options.image, 'image URL');
+    }
+    if (options.url) {
+      validateHttpUrl(options.url, 'link URL');
+    }
+  } catch (error) {
+    console.log(chalk.red(`\n❌ ${(error as Error).message}\n`));
     process.exit(1);
   }
 
@@ -47,11 +67,15 @@ export async function postCommand(message: string, options: PostOptions): Promis
     }
     targetProfiles = [profile];
   } else if (options.profiles) {
-    // Multiple profiles specified
+    // Multiple profiles specified (deduplicated by profile ID)
+    const seenIds = new Set<string>();
     for (const name of options.profiles) {
       const profile = findProfile(cache.profiles, name);
       if (profile) {
-        targetProfiles.push(profile);
+        if (!seenIds.has(profile.id)) {
+          seenIds.add(profile.id);
+          targetProfiles.push(profile);
+        }
       } else {
         console.log(chalk.yellow(`⚠️  Profile not found: ${name}`));
       }
@@ -175,58 +199,4 @@ export async function postCommand(message: string, options: PostOptions): Promis
     console.error(chalk.red(`\nError: ${(error as Error).message}\n`));
     process.exit(1);
   }
-}
-
-// =============================================================================
-// HELPERS
-// =============================================================================
-
-/**
- * Find a profile by service name, username, or ID
- */
-function findProfile(profiles: Record<string, Profile>, query: string): Profile | null {
-  const q = query.toLowerCase();
-  
-  for (const profile of Object.values(profiles)) {
-    // Match by ID
-    if (profile.id === query) {
-      return profile;
-    }
-    
-    // Match by service name
-    if (profile.service.toLowerCase() === q) {
-      return profile;
-    }
-    
-    // Match by formatted service
-    if (profile.formatted_service.toLowerCase() === q) {
-      return profile;
-    }
-    
-    // Match by username
-    if (profile.formatted_username?.toLowerCase().includes(q)) {
-      return profile;
-    }
-  }
-  
-  return null;
-}
-
-/**
- * Parse a schedule time string
- */
-function parseScheduleTime(input: string): Date | null {
-  // Try parsing as-is
-  let date = new Date(input);
-  if (!isNaN(date.getTime())) {
-    return date;
-  }
-  
-  // Try with T separator
-  date = new Date(input.replace(' ', 'T'));
-  if (!isNaN(date.getTime())) {
-    return date;
-  }
-  
-  return null;
 }

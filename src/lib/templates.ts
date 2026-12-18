@@ -1,6 +1,6 @@
 /**
  * Template Tag Processing
- * 
+ *
  * Handles {title}, {url}, {excerpt} and other template tags
  * Matches wp-to-buffer-pro tag syntax
  */
@@ -19,7 +19,7 @@ export interface TemplateContext {
   date?: string;
   time?: string;
   hashtags?: string;
-  
+
   // Custom fields
   [key: string]: string | undefined;
 }
@@ -28,7 +28,10 @@ export interface TemplateContext {
 // TAG DEFINITIONS
 // =============================================================================
 
-const TAG_PATTERN = /\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g;
+const TAG_REGEX_SOURCE = '\\{([a-zA-Z_][a-zA-Z0-9_]*)\\}';
+
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
 
 /**
  * Built-in tag processors
@@ -40,27 +43,27 @@ const BUILT_IN_TAGS: Record<string, (ctx: TemplateContext) => string> = {
   content: (ctx) => ctx.content || '',
   author: (ctx) => ctx.author || '',
   sitename: (ctx) => ctx.sitename || '',
-  
-  // Dynamic date/time
-  date: () => new Date().toISOString().split('T')[0],
-  time: () => new Date().toTimeString().split(' ')[0].slice(0, 5),
+
+  // Dynamic date/time (respect explicit context values when supplied)
+  date: (ctx) => ctx.date || new Date().toISOString().split('T')[0],
+  time: (ctx) => ctx.time || new Date().toTimeString().split(' ')[0].slice(0, 5),
   datetime: () => new Date().toISOString(),
-  
+
   // Date parts
   year: () => new Date().getFullYear().toString(),
   month: () => (new Date().getMonth() + 1).toString().padStart(2, '0'),
   day: () => new Date().getDate().toString().padStart(2, '0'),
-  
+
   // Day names
   dayname: () => new Date().toLocaleDateString('en-US', { weekday: 'long' }),
   dayname_short: () => new Date().toLocaleDateString('en-US', { weekday: 'short' }),
-  
+
   // Month names
   monthname: () => new Date().toLocaleDateString('en-US', { month: 'long' }),
   monthname_short: () => new Date().toLocaleDateString('en-US', { month: 'short' }),
-  
+
   // Hashtags (auto-generated from title/content)
-  hashtags: (ctx) => ctx.hashtags || generateHashtags(ctx.title || ctx.content || ''),
+  hashtags: (ctx) => ctx.hashtags || generateHashtags(ctx.title || ctx.content || '')
 };
 
 // =============================================================================
@@ -71,19 +74,23 @@ const BUILT_IN_TAGS: Record<string, (ctx: TemplateContext) => string> = {
  * Process a template string with the given context
  */
 export function processTemplate(template: string, context: TemplateContext): string {
-  return template.replace(TAG_PATTERN, (match, tagName) => {
+  const pattern = new RegExp(TAG_REGEX_SOURCE, 'g');
+  return template.replace(pattern, (match, tagName: string) => {
     const tag = tagName.toLowerCase();
-    
-    // Check built-in tags first
-    if (BUILT_IN_TAGS[tag]) {
+
+    // Check built-in tags first (own properties only to prevent prototype lookup)
+    if (hasOwn(BUILT_IN_TAGS, tag)) {
       return BUILT_IN_TAGS[tag](context);
     }
-    
-    // Check custom context values
-    if (context[tag] !== undefined) {
+
+    // Check custom context values (own properties only; support lowercase and exact case)
+    if (hasOwn(context, tag) && context[tag] !== undefined) {
       return context[tag] || '';
     }
-    
+    if (hasOwn(context, tagName) && context[tagName] !== undefined) {
+      return context[tagName] || '';
+    }
+
     // Unknown tag - leave as-is
     return match;
   });
@@ -94,17 +101,15 @@ export function processTemplate(template: string, context: TemplateContext): str
  */
 export function extractTags(template: string): string[] {
   const tags: string[] = [];
-  let match;
-  
-  while ((match = TAG_PATTERN.exec(template)) !== null) {
-    if (!tags.includes(match[1].toLowerCase())) {
-      tags.push(match[1].toLowerCase());
+  const pattern = new RegExp(TAG_REGEX_SOURCE, 'g');
+
+  for (const match of template.matchAll(pattern)) {
+    const tag = match[1].toLowerCase();
+    if (!tags.includes(tag)) {
+      tags.push(tag);
     }
   }
-  
-  // Reset regex state
-  TAG_PATTERN.lastIndex = 0;
-  
+
   return tags;
 }
 
@@ -113,9 +118,8 @@ export function extractTags(template: string): string[] {
  */
 export function validateTemplate(template: string): { valid: boolean; unknownTags: string[] } {
   const tags = extractTags(template);
-  const knownTags = Object.keys(BUILT_IN_TAGS);
-  const unknownTags = tags.filter(t => !knownTags.includes(t));
-  
+  const unknownTags = tags.filter(t => !hasOwn(BUILT_IN_TAGS, t));
+
   return {
     valid: unknownTags.length === 0,
     unknownTags
@@ -133,6 +137,9 @@ function truncate(str: string, maxLen: number): string {
   if (str.length <= maxLen) {
     return str;
   }
+  if (maxLen <= 1) {
+    return str.slice(0, Math.max(0, maxLen));
+  }
   return str.slice(0, maxLen - 1) + '…';
 }
 
@@ -149,18 +156,18 @@ function generateHashtags(text: string, maxTags: number = 3): string {
     'over', 'such', 'into', 'other', 'than', 'then', 'them', 'these',
     'some', 'could', 'very', 'your', 'more', 'also'
   ]);
-  
+
   const words = text
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, '')
     .split(/\s+/)
     .filter(w => w.length >= 4 && !stopWords.has(w));
-  
+
   // Get unique words, prioritize by length
   const unique = [...new Set(words)]
     .sort((a, b) => b.length - a.length)
     .slice(0, maxTags);
-  
+
   return unique.map(w => `#${w}`).join(' ');
 }
 

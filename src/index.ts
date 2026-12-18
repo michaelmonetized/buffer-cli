@@ -13,6 +13,7 @@ import { profilesCommand, profilesSyncCommand } from './commands/profiles.js';
 import { postCommand } from './commands/post.js';
 import { ensureConfigDir, loadConfig, saveConfig, updateConfig, paths } from './lib/config.js';
 import { getAvailableTags } from './lib/templates.js';
+import { parseConfigValue } from './lib/post-helpers.js';
 
 // =============================================================================
 // BANNER
@@ -123,12 +124,7 @@ config
   .command('set <key> <value>')
   .description('Set a configuration value')
   .action((key: string, value: string) => {
-    // Parse value
-    let parsedValue: unknown = value;
-    if (value === 'true') parsedValue = true;
-    else if (value === 'false') parsedValue = false;
-    else if (!isNaN(Number(value))) parsedValue = Number(value);
-    
+    const parsedValue = parseConfigValue(value);
     updateConfig(key, parsedValue);
     console.log(chalk.green(`\n✅ Set ${key} = ${JSON.stringify(parsedValue)}\n`));
   });

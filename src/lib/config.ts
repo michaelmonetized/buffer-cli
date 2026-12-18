@@ -2,35 +2,79 @@
  * Configuration management for buffer-cli
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  chmodSync,
+  rmSync,
+  renameSync
+} from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Config, AuthConfig, ProfilesCache, StatusConfig } from './types.js';
 
 // =============================================================================
-// PATHS
+// CONSTANTS & HELPERS
 // =============================================================================
 
-const CONFIG_DIR = process.env.BUFFER_CLI_CONFIG || join(homedir(), '.buffer-cli');
-const AUTH_FILE = join(CONFIG_DIR, 'auth.json');
-const CONFIG_FILE = join(CONFIG_DIR, 'config.json');
-const CACHE_DIR = join(CONFIG_DIR, 'cache');
-const PROFILES_CACHE_FILE = join(CACHE_DIR, 'profiles.json');
+const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Resolve configuration paths dynamically from BUFFER_CLI_CONFIG or ~/.buffer-cli
+ */
+function getPaths() {
+  const configDir = process.env.BUFFER_CLI_CONFIG || join(homedir(), '.buffer-cli');
+  const cacheDir = join(configDir, 'cache');
+  return {
+    CONFIG_DIR: configDir,
+    AUTH_FILE: join(configDir, 'auth.json'),
+    CONFIG_FILE: join(configDir, 'config.json'),
+    CACHE_DIR: cacheDir,
+    PROFILES_CACHE_FILE: join(cacheDir, 'profiles.json')
+  };
+}
+
+/**
+ * Atomically write a file with strict 0o600 permissions
+ */
+function writeSecureFile(targetPath: string, content: string): void {
+  ensureConfigDir();
+  const tmpPath = `${targetPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmpPath, content, { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, targetPath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
 
 // =============================================================================
 // INITIALIZATION
 // =============================================================================
 
 /**
- * Ensure config directory exists
+ * Ensure config directory exists with restricted permissions
  */
 export function ensureConfigDir(): void {
-  if (!existsSync(CONFIG_DIR)) {
-    mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const currentPaths = getPaths();
+  if (!existsSync(currentPaths.CONFIG_DIR)) {
+    mkdirSync(currentPaths.CONFIG_DIR, { recursive: true, mode: 0o700 });
   }
-  if (!existsSync(CACHE_DIR)) {
-    mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
+  chmodSync(currentPaths.CONFIG_DIR, 0o700);
+
+  if (!existsSync(currentPaths.CACHE_DIR)) {
+    mkdirSync(currentPaths.CACHE_DIR, { recursive: true, mode: 0o700 });
   }
+  chmodSync(currentPaths.CACHE_DIR, 0o700);
 }
 
 // =============================================================================
@@ -42,33 +86,33 @@ export function ensureConfigDir(): void {
  */
 export function loadAuth(): AuthConfig | null {
   try {
+    const { AUTH_FILE } = getPaths();
     if (!existsSync(AUTH_FILE)) {
       return null;
     }
     const data = readFileSync(AUTH_FILE, 'utf-8');
-    return JSON.parse(data) as AuthConfig;
+    const parsed: unknown = JSON.parse(data);
+    if (!isPlainObject(parsed)) {
+      return null;
+    }
+    return parsed as unknown as AuthConfig;
   } catch {
     return null;
   }
 }
 
 /**
- * Save auth tokens to disk
+ * Save auth tokens to disk atomically with 0o600 permissions
  */
 export function saveAuth(auth: AuthConfig): void {
-  ensureConfigDir();
-  writeFileSync(AUTH_FILE, JSON.stringify(auth, null, 2));
-  chmodSync(AUTH_FILE, 0o600); // Secure permissions
+  writeSecureFile(getPaths().AUTH_FILE, JSON.stringify(auth, null, 2));
 }
 
 /**
- * Delete auth tokens
+ * Delete auth tokens (safe if file does not exist)
  */
 export function deleteAuth(): void {
-  if (existsSync(AUTH_FILE)) {
-    const { unlinkSync } = require('node:fs');
-    unlinkSync(AUTH_FILE);
-  }
+  rmSync(getPaths().AUTH_FILE, { force: true });
 }
 
 /**
@@ -76,15 +120,15 @@ export function deleteAuth(): void {
  */
 export function isAuthenticated(): boolean {
   const auth = loadAuth();
-  if (!auth || !auth.access_token) {
+  if (!auth || typeof auth.access_token !== 'string' || auth.access_token.trim().length === 0) {
     return false;
   }
-  
-  // Check if token is expired
-  if (auth.token_expires && auth.token_expires < Date.now() / 1000) {
+
+  // Check if token is expired (handles epoch 0 properly)
+  if (typeof auth.token_expires === 'number' && auth.token_expires <= Date.now() / 1000) {
     return false;
   }
-  
+
   return true;
 }
 
@@ -141,20 +185,27 @@ export function getDefaultConfig(): Config {
  */
 export function loadConfig(): Config {
   try {
+    const { CONFIG_FILE } = getPaths();
     if (!existsSync(CONFIG_FILE)) {
       return getDefaultConfig();
     }
     const data = readFileSync(CONFIG_FILE, 'utf-8');
-    const config = JSON.parse(data) as Config;
-    
+    const parsed: unknown = JSON.parse(data);
+    if (!isPlainObject(parsed)) {
+      return getDefaultConfig();
+    }
+    const config = parsed as unknown as Partial<Config>;
+    const defaults = getDefaultConfig();
+
     // Merge with defaults to ensure all keys exist
     return {
-      ...getDefaultConfig(),
+      ...defaults,
       ...config,
       defaults: {
-        ...getDefaultConfig().defaults,
-        ...config.defaults
-      }
+        ...defaults.defaults,
+        ...(isPlainObject(config.defaults) ? config.defaults : {})
+      },
+      profiles: isPlainObject(config.profiles) ? config.profiles : {}
     };
   } catch {
     return getDefaultConfig();
@@ -165,27 +216,39 @@ export function loadConfig(): Config {
  * Save config to disk
  */
 export function saveConfig(config: Config): void {
-  ensureConfigDir();
-  writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+  writeSecureFile(getPaths().CONFIG_FILE, JSON.stringify(config, null, 2));
 }
 
 /**
  * Update a specific config value
  */
 export function updateConfig(key: string, value: unknown): void {
-  const config = loadConfig();
-  
+  if (typeof key !== 'string' || key.length === 0) {
+    throw new Error('Configuration key must be a non-empty string');
+  }
+
   // Handle nested keys like "defaults.publish.enabled"
   const keys = key.split('.');
-  let current: Record<string, unknown> = config as Record<string, unknown>;
-  
-  for (let i = 0; i < keys.length - 1; i++) {
-    if (typeof current[keys[i]] !== 'object') {
-      current[keys[i]] = {};
+  for (const segment of keys) {
+    if (segment.length === 0) {
+      throw new Error(`Invalid configuration key "${key}": empty key segment`);
     }
-    current = current[keys[i]] as Record<string, unknown>;
+    if (FORBIDDEN_KEYS.has(segment)) {
+      throw new Error(`Invalid configuration key "${key}": forbidden segment "${segment}"`);
+    }
   }
-  
+
+  const config = loadConfig();
+  let current: Record<string, unknown> = config as unknown as Record<string, unknown>;
+
+  for (let i = 0; i < keys.length - 1; i++) {
+    const segment = keys[i];
+    if (!isPlainObject(current[segment])) {
+      current[segment] = {};
+    }
+    current = current[segment] as Record<string, unknown>;
+  }
+
   current[keys[keys.length - 1]] = value;
   saveConfig(config);
 }
@@ -199,11 +262,16 @@ export function updateConfig(key: string, value: unknown): void {
  */
 export function loadProfilesCache(): ProfilesCache | null {
   try {
+    const { PROFILES_CACHE_FILE } = getPaths();
     if (!existsSync(PROFILES_CACHE_FILE)) {
       return null;
     }
     const data = readFileSync(PROFILES_CACHE_FILE, 'utf-8');
-    return JSON.parse(data) as ProfilesCache;
+    const parsed: unknown = JSON.parse(data);
+    if (!isPlainObject(parsed)) {
+      return null;
+    }
+    return parsed as unknown as ProfilesCache;
   } catch {
     return null;
   }
@@ -213,22 +281,26 @@ export function loadProfilesCache(): ProfilesCache | null {
  * Save profiles cache
  */
 export function saveProfilesCache(cache: ProfilesCache): void {
-  ensureConfigDir();
-  writeFileSync(PROFILES_CACHE_FILE, JSON.stringify(cache, null, 2));
+  writeSecureFile(getPaths().PROFILES_CACHE_FILE, JSON.stringify(cache, null, 2));
 }
 
 /**
- * Check if profiles cache is stale (older than 12 hours)
+ * Check if profiles cache is stale (older than 12 hours or invalid timestamp)
  */
 export function isProfilesCacheStale(): boolean {
   const cache = loadProfilesCache();
-  if (!cache) {
+  if (!cache || typeof cache.updated_at !== 'string') {
     return true;
   }
-  
-  const cacheAge = Date.now() - new Date(cache.updated_at).getTime();
+
+  const updatedAtMs = Date.parse(cache.updated_at);
+  if (!Number.isFinite(updatedAtMs)) {
+    return true;
+  }
+
+  const cacheAge = Date.now() - updatedAtMs;
   const twelveHours = 12 * 60 * 60 * 1000;
-  
+
   return cacheAge > twelveHours;
 }
 
@@ -237,9 +309,19 @@ export function isProfilesCacheStale(): boolean {
 // =============================================================================
 
 export const paths = {
-  CONFIG_DIR,
-  AUTH_FILE,
-  CONFIG_FILE,
-  CACHE_DIR,
-  PROFILES_CACHE_FILE
+  get CONFIG_DIR() {
+    return getPaths().CONFIG_DIR;
+  },
+  get AUTH_FILE() {
+    return getPaths().AUTH_FILE;
+  },
+  get CONFIG_FILE() {
+    return getPaths().CONFIG_FILE;
+  },
+  get CACHE_DIR() {
+    return getPaths().CACHE_DIR;
+  },
+  get PROFILES_CACHE_FILE() {
+    return getPaths().PROFILES_CACHE_FILE;
+  }
 };

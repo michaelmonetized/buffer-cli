@@ -35,7 +35,9 @@ const SERVICE_ICONS: Record<string, string> = {
 };
 
 function getServiceIcon(service: string): string {
-  return SERVICE_ICONS[service] || SERVICE_ICONS.default;
+  return Object.prototype.hasOwnProperty.call(SERVICE_ICONS, service)
+    ? SERVICE_ICONS[service]
+    : SERVICE_ICONS.default;
 }
 
 // =============================================================================

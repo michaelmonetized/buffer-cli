@@ -96,7 +96,7 @@ feat: add Pinterest board support for post command
 
 **Important:** This CLI maintains 1:1 configuration parity with wp-to-buffer-pro. When adding or modifying configuration options:
 
-1. Reference the original PHP plugin in `~/Projects/my-hustle-launch/web/old/wp-to-buffer-pro/`
+1. Reference the upstream `wp-to-buffer-pro` settings schema
 2. Ensure key names match exactly
 3. Ensure value types match exactly
 4. Update `src/lib/types.ts` accordingly

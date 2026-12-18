@@ -1,14 +1,15 @@
 /**
  * Buffer API Client
- * 
+ *
  * Interfaces with Buffer API v1 through the WPZinc gateway
  */
 
-import { loadAuth, saveAuth } from './config.js';
-import type { 
+import { loadAuth } from './config.js';
+import type {
   AuthConfig,
-  Profile, 
-  BufferUser, 
+  Profile,
+  ProfileService,
+  BufferUser,
   BufferUpdate,
   CreateUpdateParams,
   CreateUpdateResponse,
@@ -16,16 +17,51 @@ import type {
 } from './types.js';
 
 // =============================================================================
-// CONSTANTS
+// CONSTANTS & HELPERS
 // =============================================================================
 
 const API_ENDPOINT = 'https://api.bufferapp.com/1';
 const PROXY_ENDPOINT = 'https://proxy.wpzinc.net/';
 const OAUTH_GATEWAY = 'https://www.wpzinc.com/?oauth=buffer';
 const CLIENT_ID = '592d41d14d97ab7e4e571edb';
+const DEFAULT_PROXY_HOST = 'www.hustlelaunch.com';
+const HOST_PATTERN = /^[a-zA-Z0-9.-]+(?::[0-9]+)?$/;
+const REQUEST_TIMEOUT_MS = 30_000;
 
-// X-Forwarded-Host header for WPZinc gateway
-const FORWARDED_HOST = process.env.BUFFER_CLI_HOST || 'www.hustlelaunch.com';
+function getForwardedHost(useProxy: boolean): string | null {
+  const envHost = process.env.BUFFER_CLI_HOST;
+  if (envHost !== undefined && envHost.trim().length > 0) {
+    const trimmed = envHost.trim();
+    if (!HOST_PATTERN.test(trimmed)) {
+      throw new Error('Invalid BUFFER_CLI_HOST value: must be a valid hostname');
+    }
+    return trimmed;
+  }
+  return useProxy ? DEFAULT_PROXY_HOST : null;
+}
+
+function validateId(value: string, label: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(`${label} is required`);
+  }
+  return encodeURIComponent(value.trim());
+}
+
+function redactSecrets(message: string, secrets: string[]): string {
+  let sanitized = message.replace(
+    /((?:access|refresh)_token)(?:=|%3D)[^&\s"']+/gi,
+    '$1=[REDACTED]'
+  );
+  for (const secret of secrets) {
+    if (!secret) continue;
+    sanitized = sanitized.split(secret).join('[REDACTED]');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) {
+      sanitized = sanitized.split(encoded).join('[REDACTED]');
+    }
+  }
+  return sanitized;
+}
 
 // =============================================================================
 // API CLIENT CLASS
@@ -34,13 +70,11 @@ const FORWARDED_HOST = process.env.BUFFER_CLI_HOST || 'www.hustlelaunch.com';
 export class BufferApi {
   private accessToken: string;
   private refreshToken: string;
-  private tokenExpires: number | false;
   private useProxy: boolean;
 
   constructor(auth: AuthConfig, useProxy: boolean = false) {
     this.accessToken = auth.access_token;
     this.refreshToken = auth.refresh_token;
-    this.tokenExpires = auth.token_expires;
     this.useProxy = useProxy;
   }
 
@@ -89,55 +123,81 @@ export class BufferApi {
   private async request<T>(
     endpoint: string,
     method: 'GET' | 'POST' = 'GET',
-    params: Record<string, unknown> = {}
+    params: Record<string, string> = {}
   ): Promise<T> {
     // Check token exists
-    if (!this.accessToken) {
+    if (!this.accessToken || this.accessToken.trim().length === 0) {
       throw new Error('No access token. Please run: buffer-cli auth');
     }
 
-    // Build URL
+    const secrets = [this.accessToken, this.refreshToken];
+
+    // Build URL with encoded token
     const separator = endpoint.includes('?') ? '&' : '?';
-    const url = `${API_ENDPOINT}${endpoint}${separator}access_token=${this.accessToken}`;
+    const encodedToken = encodeURIComponent(this.accessToken);
+    const url = `${API_ENDPOINT}${endpoint}${separator}access_token=${encodedToken}`;
 
     // Headers
     const headers: Record<string, string> = {
-      'User-Agent': 'buffer-cli/1.0.0',
-      'X-Forwarded-Host': FORWARDED_HOST
+      'User-Agent': 'buffer-cli/1.0.0'
     };
+    const forwardedHost = getForwardedHost(this.useProxy);
+    if (forwardedHost) {
+      headers['X-Forwarded-Host'] = forwardedHost;
+    }
 
     // Make request
     let response: Response;
+    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 
-    if (this.useProxy) {
-      // Route through WPZinc proxy
-      const proxyParams = new URLSearchParams({
-        url,
-        method: method.toLowerCase(),
-        params: new URLSearchParams(params as Record<string, string>).toString()
-      });
-      response = await fetch(`${PROXY_ENDPOINT}?${proxyParams}`, { headers });
-    } else {
-      // Direct request
-      const options: RequestInit = {
-        method,
-        headers
-      };
+    try {
+      if (this.useProxy) {
+        // Route through WPZinc proxy
+        const proxyParams = new URLSearchParams({
+          url,
+          method: method.toLowerCase(),
+          params: new URLSearchParams(params).toString()
+        });
+        response = await fetch(`${PROXY_ENDPOINT}?${proxyParams}`, { headers, signal });
+      } else {
+        // Direct request
+        const options: RequestInit = {
+          method,
+          headers,
+          signal
+        };
 
-      if (method === 'POST') {
-        headers['Content-Type'] = 'application/x-www-form-urlencoded';
-        options.body = new URLSearchParams(params as Record<string, string>).toString();
+        if (method === 'POST') {
+          headers['Content-Type'] = 'application/x-www-form-urlencoded';
+          options.body = new URLSearchParams(params).toString();
+        }
+
+        response = await fetch(url, options);
       }
-
-      response = await fetch(url, options);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`Buffer API request failed: ${redactSecrets(msg, secrets)}`);
     }
 
-    // Parse response
-    const data = await response.json();
+    // Parse response safely without double-reading body
+    const rawText = await response.text();
+    let data: unknown;
+    try {
+      data = rawText.length > 0 ? JSON.parse(rawText) : null;
+    } catch {
+      throw new Error(
+        `Buffer API Error #${response.status}: Invalid JSON response from server`
+      );
+    }
+
+    const errorObj =
+      data !== null && typeof data === 'object' && !Array.isArray(data)
+        ? (data as ApiError)
+        : null;
 
     // Handle errors
-    if (!response.ok || data.error || (data.code && data.code !== 200)) {
-      throw this.parseError(data, response.status);
+    if (!response.ok || errorObj?.error || (errorObj?.code && errorObj.code !== 200)) {
+      throw this.parseError(errorObj ?? { code: response.status }, response.status, secrets);
     }
 
     return data as T;
@@ -147,7 +207,7 @@ export class BufferApi {
     return this.request<T>(endpoint, 'GET');
   }
 
-  private async post<T>(endpoint: string, params: Record<string, unknown>): Promise<T> {
+  private async post<T>(endpoint: string, params: Record<string, string>): Promise<T> {
     return this.request<T>(endpoint, 'POST', params);
   }
 
@@ -155,9 +215,9 @@ export class BufferApi {
   // ERROR HANDLING
   // ===========================================================================
 
-  private parseError(data: ApiError, httpCode: number): Error {
+  private parseError(data: ApiError, httpCode: number, secrets: string[]): Error {
     const code = data.code || httpCode;
-    let message = data.message || data.error || 'Unknown error';
+    let message = redactSecrets(data.message || data.error || 'Unknown error', secrets);
 
     // Add helpful context based on error code
     switch (code) {
@@ -202,23 +262,31 @@ export class BufferApi {
    */
   async getProfiles(): Promise<Profile[]> {
     const response = await this.get<RawProfile[]>('/profiles.json?subprofiles=1');
-    
+    if (!Array.isArray(response)) {
+      throw new Error('Buffer API Error: Unexpected profiles response format');
+    }
+
     // Transform response to our Profile type
     return response.map(p => ({
       id: p.id,
       social_network_id: p.service_id,
       formatted_service: p.formatted_service,
       formatted_username: p.formatted_username || '',
-      service: p.service,
+      service: p.service as ProfileService,
       timezone: p.timezone,
       can_be_subprofile: false,
-      subprofiles: p.subprofiles ? Object.fromEntries(
-        p.subprofiles.map(sp => [sp.id, {
-          id: sp.id,
-          name: sp.name,
-          service: sp.service
-        }])
-      ) : undefined
+      subprofiles: p.subprofiles
+        ? Object.fromEntries(
+            p.subprofiles.map(sp => [
+              sp.id,
+              {
+                id: sp.id,
+                name: sp.name,
+                service: sp.service
+              }
+            ])
+          )
+        : undefined
     }));
   }
 
@@ -226,14 +294,16 @@ export class BufferApi {
    * Get pending updates for a profile
    */
   async getPendingUpdates(profileId: string): Promise<{ updates: BufferUpdate[] }> {
-    return this.get<{ updates: BufferUpdate[] }>(`/profiles/${profileId}/updates/pending.json`);
+    const safeId = validateId(profileId, 'Profile ID');
+    return this.get<{ updates: BufferUpdate[] }>(`/profiles/${safeId}/updates/pending.json`);
   }
 
   /**
    * Get a specific update
    */
   async getUpdate(updateId: string): Promise<BufferUpdate> {
-    return this.get<BufferUpdate>(`/updates/${updateId}.json`);
+    const safeId = validateId(updateId, 'Update ID');
+    return this.get<BufferUpdate>(`/updates/${safeId}.json`);
   }
 
   /**
